@@ -3,9 +3,6 @@
 A web platform for the CSE Department, SUST: routine, classrooms, attendance, results,
 materials, assignments, notices, polls and the academic archive in one place.
 
-- Requirements: `Department Academic Management Platform.pdf`
-- Build plan and progress: [PROJECT_PLAN.md](PROJECT_PLAN.md)
-
 ## Run it locally
 
 Requires Node.js 22.12 or newer. Nothing else needs to be installed; PostgreSQL is
