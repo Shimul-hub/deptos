@@ -1,0 +1,9 @@
+node_modules
+dist
+.data
+storage
+coverage
+package-lock.json
+apps/api/src/generated
+apps/api/prisma/migrations
+*.pdf

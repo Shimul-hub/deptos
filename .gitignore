@@ -1,0 +1,32 @@
+# dependencies
+node_modules/
+
+# environment and secrets
+.env
+.env.*
+!.env.example
+
+# local database and uploaded files
+.data/
+storage/
+
+# build output
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# generated Prisma client
+apps/api/src/generated/
+
+# logs and editor files
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# spreadsheets with real student or teacher data must never be committed
+/*.xlsx
+/*.xls
+/*.csv
