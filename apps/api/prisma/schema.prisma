@@ -1,0 +1,892 @@
+// Database schema for the Department Academic Management Platform.
+// One central PostgreSQL database; semesters, courses and batches are
+// separated by relationships, not by separate databases.
+//
+// Rules that Prisma cannot express (check constraints, partial unique
+// indexes, the append-only audit trigger) live in the SQL migrations and are
+// listed in the comment above each model they protect.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum UserStatus {
+  /// Record created by an administrator; the person has not activated it yet.
+  PENDING
+  ACTIVE
+  /// Deactivated by an administrator; cannot sign in.
+  SUSPENDED
+
+  @@map("user_status")
+}
+
+/// Account-level roles. Class Representative is not a role: it is a scoped
+/// assignment (see ClassRepresentative).
+enum Role {
+  STUDENT
+  TEACHER
+  ADMIN
+
+  @@map("role")
+}
+
+enum BatchStatus {
+  ACTIVE
+  GRADUATED
+
+  @@map("batch_status")
+}
+
+enum StudentStatus {
+  ACTIVE
+  GRADUATED
+  WITHDRAWN
+
+  @@map("student_status")
+}
+
+enum SemesterStatus {
+  UPCOMING
+  ACTIVE
+  /// Classes are over; results may still be in progress.
+  COMPLETED
+  /// Read-only history (PRD section 31).
+  ARCHIVED
+
+  @@map("semester_status")
+}
+
+enum CourseType {
+  THEORY
+  LAB
+  PROJECT
+  VIVA
+  OTHER
+
+  @@map("course_type")
+}
+
+enum EnrollmentType {
+  REGULAR
+  /// A student repeating the course with a later batch.
+  RETAKE
+
+  @@map("enrollment_type")
+}
+
+enum EnrollmentStatus {
+  ENROLLED
+  WITHDRAWN
+
+  @@map("enrollment_status")
+}
+
+enum RoomType {
+  CLASSROOM
+  LAB
+  /// Large lecture hall, e.g. Gallery 2.
+  GALLERY
+  SEMINAR_ROOM
+  OTHER
+
+  @@map("room_type")
+}
+
+// ───────────────────────── Users and roles ─────────────────────────
+
+/// A person known to the department. Users are never hard-deleted; they are suspended.
+/// `email` is case-insensitive (citext). It may be missing for someone the
+/// department has on record without an address: they appear on class lists
+/// but cannot sign in until an e-mail is added.
+/// SQL: an ACTIVE user always has an e-mail.
+model User {
+  id                String     @id @default(uuid(7)) @db.Uuid
+  email             String?    @unique @db.Citext
+  fullName          String     @map("full_name")
+  phone             String?
+  /// Null until the person activates the account and sets a password.
+  passwordHash      String?    @map("password_hash")
+  status            UserStatus @default(PENDING)
+  lastLoginAt       DateTime?  @map("last_login_at") @db.Timestamptz(3)
+  /// When the person first set a password.
+  activatedAt       DateTime?  @map("activated_at") @db.Timestamptz(3)
+  passwordChangedAt DateTime?  @map("password_changed_at") @db.Timestamptz(3)
+  /// Consecutive wrong passwords since the last successful sign-in.
+  failedLoginCount  Int        @default(0) @map("failed_login_count")
+  /// Sign-in is refused until this time after too many wrong passwords.
+  lockedUntil       DateTime?  @map("locked_until") @db.Timestamptz(3)
+  createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  roles                  UserRole[]              @relation("UserRoles")
+  rolesGranted           UserRole[]              @relation("RolesGrantedBy")
+  studentProfile         StudentProfile?
+  teacherProfile         TeacherProfile?
+  crAssigned             ClassRepresentative[]   @relation("CrAssignedBy")
+  crRevoked              ClassRepresentative[]   @relation("CrRevokedBy")
+  auditLogs              AuditLog[]
+  sessions               Session[]
+  accountTokens          AccountToken[]          @relation("AccountTokenUser")
+  tokensIssued           AccountToken[]          @relation("AccountTokenIssuer")
+  reservations           RoomReservation[]       @relation("ReservationsMade")
+  releases               RoomReservation[]       @relation("ReservationsReleased")
+  scheduleChanges        ScheduleChange[]
+  notifications          Notification[]
+  pushSubscriptions      PushSubscription[]
+  notificationPreference NotificationPreference?
+  filesUploaded          StoredFile[]
+  materialsUploaded      CourseMaterial[]        @relation("MaterialUploader")
+  materialsDeleted       CourseMaterial[]        @relation("MaterialDeleter")
+
+  @@index([status])
+  @@map("users")
+}
+
+/// A user can hold several roles (for example a teacher who is also an administrator).
+model UserRole {
+  userId      String   @map("user_id") @db.Uuid
+  role        Role
+  grantedAt   DateTime @default(now()) @map("granted_at") @db.Timestamptz(3)
+  grantedById String?  @map("granted_by_id") @db.Uuid
+
+  user      User  @relation("UserRoles", fields: [userId], references: [id], onDelete: Cascade)
+  grantedBy User? @relation("RolesGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+
+  @@id([userId, role])
+  @@index([role])
+  @@map("user_roles")
+}
+
+/// One signed-in browser. Only hashes of the refresh token are stored, so a
+/// copy of the database cannot be used to sign in.
+model Session {
+  id                       String    @id @default(uuid(7)) @db.Uuid
+  userId                   String    @map("user_id") @db.Uuid
+  refreshTokenHash         String    @unique @map("refresh_token_hash")
+  /// The token replaced by the last rotation; accepted briefly so two tabs
+  /// refreshing at the same moment do not sign the user out.
+  previousRefreshTokenHash String?   @unique @map("previous_refresh_token_hash")
+  rotatedAt                DateTime? @map("rotated_at") @db.Timestamptz(3)
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUsedAt               DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(3)
+  /// Moves forward on each use (idle timeout).
+  expiresAt                DateTime  @map("expires_at") @db.Timestamptz(3)
+  /// Hard limit; the session cannot be extended past this.
+  absoluteExpiresAt        DateTime  @map("absolute_expires_at") @db.Timestamptz(3)
+  revokedAt                DateTime? @map("revoked_at") @db.Timestamptz(3)
+  revokedReason            String?   @map("revoked_reason")
+  userAgent                String?   @map("user_agent")
+  ipAddress                String?   @map("ip_address")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+enum AccountTokenType {
+  ACTIVATION
+  PASSWORD_RESET
+
+  @@map("account_token_type")
+}
+
+/// Single-use link for activating an account or resetting a password.
+/// Only the hash of the token is stored.
+model AccountToken {
+  id         String           @id @default(uuid(7)) @db.Uuid
+  userId     String           @map("user_id") @db.Uuid
+  type       AccountTokenType
+  tokenHash  String           @unique @map("token_hash")
+  expiresAt  DateTime         @map("expires_at") @db.Timestamptz(3)
+  usedAt     DateTime?        @map("used_at") @db.Timestamptz(3)
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// The administrator who issued the link; null when the user requested it.
+  issuedById String?          @map("issued_by_id") @db.Uuid
+
+  user     User  @relation("AccountTokenUser", fields: [userId], references: [id], onDelete: Cascade)
+  issuedBy User? @relation("AccountTokenIssuer", fields: [issuedById], references: [id], onDelete: SetNull)
+
+  @@index([userId, type])
+  @@index([expiresAt])
+  @@map("account_tokens")
+}
+
+// ─────────────────────── Academic structure ───────────────────────
+
+model Department {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  /// Short code, e.g. CSE.
+  code      String   @unique
+  name      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  batches  Batch[]
+  teachers TeacherProfile[]
+  courses  Course[]
+
+  @@map("departments")
+}
+
+/// A cohort of students admitted together.
+model Batch {
+  id               String      @id @default(uuid(7)) @db.Uuid
+  departmentId     String      @map("department_id") @db.Uuid
+  /// Display name, e.g. "CSE 2021".
+  name             String
+  /// e.g. "2021-22".
+  admissionSession String      @map("admission_session")
+  status           BatchStatus @default(ACTIVE)
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  department           Department            @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  students             StudentProfile[]
+  semesters            Semester[]
+  classRepresentatives ClassRepresentative[]
+  roomReservations     RoomReservation[]
+
+  @@unique([departmentId, name])
+  /// One batch per admission session in a department.
+  @@unique([departmentId, admissionSession])
+  @@map("batches")
+}
+
+model StudentProfile {
+  id             String        @id @default(uuid(7)) @db.Uuid
+  userId         String        @unique @map("user_id") @db.Uuid
+  /// University registration number, e.g. 2021331001.
+  registrationNo String        @unique @map("registration_no")
+  /// Position in the class list (the "Roll" column on attendance sheets).
+  classRoll      Int?          @map("class_roll")
+  /// Section letter when the batch is split (A, B); null when it is not.
+  section        String?
+  batchId        String        @map("batch_id") @db.Uuid
+  status         StudentStatus @default(ACTIVE)
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user        User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  batch       Batch                 @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  enrollments Enrollment[]
+  crTerms     ClassRepresentative[]
+
+  @@unique([batchId, classRoll])
+  @@index([batchId])
+  @@map("student_profiles")
+}
+
+model TeacherProfile {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  userId       String   @unique @map("user_id") @db.Uuid
+  departmentId String   @map("department_id") @db.Uuid
+  /// e.g. Professor, Associate Professor, Assistant Professor, Lecturer.
+  designation  String
+  /// Short code used on printed routines, e.g. "MSR". Used by routine import.
+  initials     String?  @unique
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user           User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  department     Department            @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  offerings      OfferingTeacher[]
+  routineEntries RoutineEntryTeacher[]
+
+  @@index([departmentId])
+  @@map("teacher_profiles")
+}
+
+/// A student acting as Class Representative for a batch. History is kept:
+/// revoking sets `revokedAt` instead of deleting the row.
+/// SQL: at most one un-revoked row per (student, batch).
+model ClassRepresentative {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  studentId    String    @map("student_id") @db.Uuid
+  batchId      String    @map("batch_id") @db.Uuid
+  assignedAt   DateTime  @default(now()) @map("assigned_at") @db.Timestamptz(3)
+  assignedById String?   @map("assigned_by_id") @db.Uuid
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(3)
+  revokedById  String?   @map("revoked_by_id") @db.Uuid
+
+  student    StudentProfile @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  batch      Batch          @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  assignedBy User?          @relation("CrAssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+  revokedBy  User?          @relation("CrRevokedBy", fields: [revokedById], references: [id], onDelete: SetNull)
+
+  @@index([batchId])
+  @@index([studentId])
+  @@map("class_representatives")
+}
+
+/// One term of one batch, e.g. "3-2" of CSE 2021. The central container for
+/// that term's offerings, routine, attendance and results.
+/// SQL: year_level 1–4, term 1–2, end_date after start_date,
+///      at most one ACTIVE semester per batch.
+model Semester {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  batchId         String         @map("batch_id") @db.Uuid
+  yearLevel       Int            @map("year_level") @db.SmallInt
+  term            Int            @db.SmallInt
+  /// The academic year the term runs in, e.g. "2025-26".
+  academicSession String         @map("academic_session")
+  /// Unknown until the department announces them; required to make the semester ACTIVE.
+  startDate       DateTime?      @map("start_date") @db.Date
+  endDate         DateTime?      @map("end_date") @db.Date
+  status          SemesterStatus @default(UPCOMING)
+  completedAt     DateTime?      @map("completed_at") @db.Timestamptz(3)
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  batch     Batch            @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  offerings CourseOffering[]
+
+  @@unique([batchId, yearLevel, term])
+  @@index([status])
+  @@map("semesters")
+}
+
+/// Catalogue entry, e.g. "CSE 310 — Database Systems". Lives across semesters;
+/// the question bank and archive attach here.
+/// SQL: code is canonical ("CSE 310", "CSE 0613 1133", "EEE 0713 1109D"), credits 0–20.
+model Course {
+  id           String     @id @default(uuid(7)) @db.Uuid
+  departmentId String     @map("department_id") @db.Uuid
+  /// Canonical form: upper-case letters, one space, digits ("CSE 310").
+  code         String     @unique
+  title        String
+  credits      Decimal    @db.Decimal(4, 2)
+  /// Weekly contact hours, written "3+0" (theory+lab) in the course distribution.
+  theoryHours  Decimal?   @map("theory_hours") @db.Decimal(4, 1)
+  labHours     Decimal?   @map("lab_hours") @db.Decimal(4, 1)
+  type         CourseType @default(THEORY)
+  /// Position in the syllabus; used to suggest offerings for a new semester.
+  yearLevel    Int?       @map("year_level") @db.SmallInt
+  term         Int?       @db.SmallInt
+  description  String?
+  isActive     Boolean    @default(true) @map("is_active")
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  department Department       @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  offerings  CourseOffering[]
+
+  @@index([departmentId])
+  @@map("courses")
+}
+
+/// A course taught in one semester. Materials, attendance, assessments and
+/// results attach here.
+/// SQL: credits greater than 0 and at most 20.
+model CourseOffering {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  courseId   String   @map("course_id") @db.Uuid
+  semesterId String   @map("semester_id") @db.Uuid
+  /// Empty when the course is not split into sections.
+  section    String   @default("")
+  /// Copied from the course when the offering is created, so later catalogue
+  /// changes never alter past GPA calculations.
+  credits    Decimal  @db.Decimal(4, 2)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  course          Course            @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  semester        Semester          @relation(fields: [semesterId], references: [id], onDelete: Restrict)
+  teachers        OfferingTeacher[]
+  enrollments     Enrollment[]
+  routineEntries  RoutineEntry[]
+  sessions        ClassSession[]
+  reservations    RoomReservation[]
+  scheduleChanges ScheduleChange[]
+  materials       CourseMaterial[]
+
+  @@unique([courseId, semesterId, section])
+  @@index([semesterId])
+  @@map("course_offerings")
+}
+
+/// Teachers of an offering. A course can be co-taught.
+/// SQL: at most one primary teacher per offering.
+model OfferingTeacher {
+  offeringId String   @map("offering_id") @db.Uuid
+  teacherId  String   @map("teacher_id") @db.Uuid
+  isPrimary  Boolean  @default(true) @map("is_primary")
+  assignedAt DateTime @default(now()) @map("assigned_at") @db.Timestamptz(3)
+
+  offering CourseOffering @relation(fields: [offeringId], references: [id], onDelete: Cascade)
+  teacher  TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Restrict)
+
+  @@id([offeringId, teacherId])
+  @@index([teacherId])
+  @@map("offering_teachers")
+}
+
+/// Which student takes which offering. Drives who receives notifications,
+/// who appears on attendance and result sheets, and who can open materials
+/// (PRD section 40).
+model Enrollment {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  offeringId  String           @map("offering_id") @db.Uuid
+  studentId   String           @map("student_id") @db.Uuid
+  type        EnrollmentType   @default(REGULAR)
+  status      EnrollmentStatus @default(ENROLLED)
+  enrolledAt  DateTime         @default(now()) @map("enrolled_at") @db.Timestamptz(3)
+  withdrawnAt DateTime?        @map("withdrawn_at") @db.Timestamptz(3)
+
+  offering CourseOffering @relation(fields: [offeringId], references: [id], onDelete: Restrict)
+  student  StudentProfile @relation(fields: [studentId], references: [id], onDelete: Restrict)
+
+  @@unique([offeringId, studentId])
+  @@index([studentId])
+  @@map("enrollments")
+}
+
+// ───────────────────────────── Rooms ─────────────────────────────
+
+/// SQL: capacity greater than 0.
+model Room {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  /// What people call it, e.g. "603" or "Gallery 2".
+  code      String   @unique
+  name      String?
+  building  String?
+  floor     Int?     @db.SmallInt
+  /// Seats; unknown for some rooms.
+  capacity  Int?
+  type      RoomType @default(CLASSROOM)
+  isActive  Boolean  @default(true) @map("is_active")
+  notes     String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  routineEntries   RoutineEntry[]
+  sessions         ClassSession[]    @relation("SessionRoom")
+  originalSessions ClassSession[]    @relation("SessionOriginalRoom")
+  reservations     RoomReservation[]
+  bookings         RoomBooking[]
+  changesFrom      ScheduleChange[]  @relation("ChangeFromRoom")
+  changesTo        ScheduleChange[]  @relation("ChangeToRoom")
+
+  @@map("rooms")
+}
+
+enum ReservationPurpose {
+  EXAM
+  EVENT
+  MEETING
+  SEMINAR
+  WORKSHOP
+  /// An extra or make-up class of a batch, usually reserved by its CR.
+  CLASS
+  OTHER
+
+  @@map("reservation_purpose")
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+
+  @@map("reservation_status")
+}
+
+/// A room held for something other than the weekly routine (PRD section 11):
+/// an official reservation by an administrator (exam, event, seminar), or a
+/// free room a Class Representative takes for their batch.
+/// Released reservations are kept, for history.
+/// SQL: starts before it ends, on its date; a CLASS reservation names a batch;
+/// an ACTIVE one holds a row in room_bookings, so it cannot overlap anything.
+model RoomReservation {
+  id            String             @id @default(uuid(7)) @db.Uuid
+  roomId        String             @map("room_id") @db.Uuid
+  /// Local date the reservation is on.
+  date          DateTime           @db.Date
+  startsAt      DateTime           @map("starts_at") @db.Timestamptz(3)
+  endsAt        DateTime           @map("ends_at") @db.Timestamptz(3)
+  purpose       ReservationPurpose
+  /// Made with administrator authority; outranks class reservations and changes.
+  isOfficial    Boolean            @map("is_official")
+  /// What it is for, shown to everyone ("Midterm, CSE 3/2").
+  title         String
+  details       String?
+  /// The batch (and section, "" for all) a class reservation is for.
+  batchId       String?            @map("batch_id") @db.Uuid
+  section       String             @default("")
+  offeringId    String?            @map("offering_id") @db.Uuid
+  reservedById  String             @map("reserved_by_id") @db.Uuid
+  status        ReservationStatus  @default(ACTIVE)
+  releasedAt    DateTime?          @map("released_at") @db.Timestamptz(3)
+  releasedById  String?            @map("released_by_id") @db.Uuid
+  releaseReason String?            @map("release_reason")
+  createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  room       Room            @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  batch      Batch?          @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  offering   CourseOffering? @relation(fields: [offeringId], references: [id], onDelete: Restrict)
+  reservedBy User            @relation("ReservationsMade", fields: [reservedById], references: [id], onDelete: Restrict)
+  releasedBy User?           @relation("ReservationsReleased", fields: [releasedById], references: [id], onDelete: Restrict)
+  booking    RoomBooking?
+
+  @@index([roomId, startsAt])
+  @@index([date])
+  @@index([batchId, startsAt])
+  @@index([reservedById])
+  @@map("room_reservations")
+}
+
+/// Everything that holds a room at a time: each scheduled class with a room
+/// and each active reservation has exactly one row here, kept by database
+/// triggers on class_sessions and room_reservations. Never written by the API.
+/// SQL: an exclusion constraint makes two overlapping rows for one room
+/// impossible (PRD section 10), whatever the order requests arrive in.
+model RoomBooking {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roomId         String   @map("room_id") @db.Uuid
+  startsAt       DateTime @map("starts_at") @db.Timestamptz(3)
+  endsAt         DateTime @map("ends_at") @db.Timestamptz(3)
+  classSessionId String?  @unique @map("class_session_id") @db.Uuid
+  reservationId  String?  @unique @map("reservation_id") @db.Uuid
+
+  room         Room             @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  classSession ClassSession?    @relation(fields: [classSessionId], references: [id], onDelete: Cascade)
+  reservation  RoomReservation? @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+
+  @@index([roomId, startsAt])
+  @@map("room_bookings")
+}
+
+// ───────────────────────────── Routine ─────────────────────────────
+
+/// One weekly class in the routine: a course of a semester on a weekday,
+/// from one time to another, in a room. Theory classes are usually for the
+/// whole batch (section ""); labs are often split by section.
+/// SQL: day 0–6 (0 = Sunday), start before end, times within the day.
+/// Conflicts (room, teacher, batch) are checked by the API under a lock;
+/// dated sessions are additionally protected by an exclusion constraint.
+model RoutineEntry {
+  id                 String   @id @default(uuid(7)) @db.Uuid
+  offeringId         String   @map("offering_id") @db.Uuid
+  dayOfWeek          Int      @map("day_of_week") @db.SmallInt
+  /// Minutes after midnight, local time (09:00 = 540).
+  startMinute        Int      @map("start_minute") @db.SmallInt
+  endMinute          Int      @map("end_minute") @db.SmallInt
+  /// "" for the whole batch, or one section letter.
+  section            String   @default("")
+  roomId             String?  @map("room_id") @db.Uuid
+  /// Where the class is held when it is not one of our rooms, e.g. "EEE".
+  location           String?
+  /// Electives: may share a time with other classes of the same batch.
+  allowsBatchOverlap Boolean  @default(false) @map("allows_batch_overlap")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  offering CourseOffering        @relation(fields: [offeringId], references: [id], onDelete: Cascade)
+  room     Room?                 @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  sessions ClassSession[]
+  teachers RoutineEntryTeacher[]
+
+  @@index([dayOfWeek, startMinute])
+  @@index([offeringId])
+  @@index([roomId])
+  @@map("routine_entries")
+}
+
+/// Which of the course's teachers take this weekly class. A course often
+/// lists two teachers who split its classes (by section or by part of the
+/// term). No rows means "all teachers of the course".
+model RoutineEntryTeacher {
+  entryId   String @map("entry_id") @db.Uuid
+  teacherId String @map("teacher_id") @db.Uuid
+
+  entry   RoutineEntry   @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@id([entryId, teacherId])
+  @@index([teacherId])
+  @@map("routine_entry_teachers")
+}
+
+enum ClassSessionStatus {
+  SCHEDULED
+  CANCELLED
+
+  @@map("class_session_status")
+}
+
+/// One dated class, generated from the weekly routine for the semester's
+/// dates. Schedule changes (Step 10) edit single sessions and mark them
+/// modified so regeneration leaves them alone.
+/// SQL: starts before it ends; no two scheduled sessions in one room overlap.
+model ClassSession {
+  id               String             @id @default(uuid(7)) @db.Uuid
+  offeringId       String             @map("offering_id") @db.Uuid
+  routineEntryId   String?            @map("routine_entry_id") @db.Uuid
+  section          String             @default("")
+  date             DateTime           @db.Date
+  startsAt         DateTime           @map("starts_at") @db.Timestamptz(3)
+  endsAt           DateTime           @map("ends_at") @db.Timestamptz(3)
+  roomId           String?            @map("room_id") @db.Uuid
+  location         String?
+  status           ClassSessionStatus @default(SCHEDULED)
+  /// Changed by hand; never replaced when the routine is regenerated.
+  isModified       Boolean            @default(false) @map("is_modified")
+  /// Where and when the class was before its first change (PRD section 8:
+  /// the previous schedule is preserved). Null for a class never changed.
+  originalDate     DateTime?          @map("original_date") @db.Date
+  originalStartsAt DateTime?          @map("original_starts_at") @db.Timestamptz(3)
+  originalEndsAt   DateTime?          @map("original_ends_at") @db.Timestamptz(3)
+  originalRoomId   String?            @map("original_room_id") @db.Uuid
+  originalLocation String?            @map("original_location")
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  offering     CourseOffering   @relation(fields: [offeringId], references: [id], onDelete: Cascade)
+  routineEntry RoutineEntry?    @relation(fields: [routineEntryId], references: [id], onDelete: SetNull)
+  room         Room?            @relation("SessionRoom", fields: [roomId], references: [id], onDelete: Restrict)
+  originalRoom Room?            @relation("SessionOriginalRoom", fields: [originalRoomId], references: [id], onDelete: Restrict)
+  booking      RoomBooking?
+  changes      ScheduleChange[]
+
+  @@unique([routineEntryId, date])
+  @@index([offeringId, startsAt])
+  @@index([roomId, startsAt])
+  @@index([date])
+  @@map("class_sessions")
+}
+
+enum ScheduleChangeKind {
+  MOVED
+  CANCELLED
+  RESTORED
+
+  @@map("schedule_change_kind")
+}
+
+/// One change to one dated class (PRD section 8): moved to another time or
+/// room, cancelled, or a cancellation undone. Records where the class was
+/// before and after, who changed it and why. Never edited or deleted, except
+/// together with the class itself.
+model ScheduleChange {
+  id           String             @id @default(uuid(7)) @db.Uuid
+  sessionId    String             @map("session_id") @db.Uuid
+  offeringId   String             @map("offering_id") @db.Uuid
+  kind         ScheduleChangeKind
+  fromDate     DateTime           @map("from_date") @db.Date
+  fromStartsAt DateTime           @map("from_starts_at") @db.Timestamptz(3)
+  fromEndsAt   DateTime           @map("from_ends_at") @db.Timestamptz(3)
+  fromRoomId   String?            @map("from_room_id") @db.Uuid
+  fromLocation String?            @map("from_location")
+  toDate       DateTime           @map("to_date") @db.Date
+  toStartsAt   DateTime           @map("to_starts_at") @db.Timestamptz(3)
+  toEndsAt     DateTime           @map("to_ends_at") @db.Timestamptz(3)
+  toRoomId     String?            @map("to_room_id") @db.Uuid
+  toLocation   String?            @map("to_location")
+  reason       String?
+  changedById  String             @map("changed_by_id") @db.Uuid
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  session   ClassSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  offering  CourseOffering @relation(fields: [offeringId], references: [id], onDelete: Cascade)
+  fromRoom  Room?          @relation("ChangeFromRoom", fields: [fromRoomId], references: [id], onDelete: Restrict)
+  toRoom    Room?          @relation("ChangeToRoom", fields: [toRoomId], references: [id], onDelete: Restrict)
+  changedBy User           @relation(fields: [changedById], references: [id], onDelete: Restrict)
+
+  @@index([sessionId, createdAt])
+  @@index([offeringId, createdAt])
+  @@index([createdAt])
+  @@map("schedule_changes")
+}
+
+enum NotificationPriority {
+  /// Shown prominently: a class moved, cancelled or its room changed.
+  CRITICAL
+  /// Results, assignments, polls.
+  IMPORTANT
+  /// Materials and general updates; in the notification centre only.
+  NORMAL
+
+  @@map("notification_priority")
+}
+
+/// One notification for one person (PRD sections 18 and 41). Created by the
+/// feature that caused it, in the same transaction, and delivered at once to
+/// the person's open browsers. `eventKey` names the event, so one event never
+/// notifies the same person twice.
+model Notification {
+  id        String               @id @default(uuid(7)) @db.Uuid
+  userId    String               @map("user_id") @db.Uuid
+  /// Dotted event name, e.g. "class.moved".
+  type      String
+  priority  NotificationPriority
+  title     String
+  body      String
+  /// Where in the app it leads, e.g. "/routine/sessions/<id>".
+  link      String?
+  eventKey  String               @map("event_key")
+  createdAt DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  readAt    DateTime?            @map("read_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, eventKey])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+/// A browser that agreed to receive push notifications for a person (Web
+/// Push). The endpoint is the browser's address at its push service; the keys
+/// encrypt what is sent. Removed when the push service says it is gone.
+model PushSubscription {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  endpoint      String    @unique
+  p256dh        String
+  auth          String
+  userAgent     String?   @map("user_agent")
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastSuccessAt DateTime? @map("last_success_at") @db.Timestamptz(3)
+  /// Failed deliveries in a row; the subscription is dropped after several.
+  failures      Int       @default(0)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("push_subscriptions")
+}
+
+/// Which notifications a person also wants as browser push. In-app
+/// notifications are always kept. No row means the defaults.
+model NotificationPreference {
+  userId        String   @id @map("user_id") @db.Uuid
+  pushCritical  Boolean  @default(true) @map("push_critical")
+  pushImportant Boolean  @default(true) @map("push_important")
+  pushNormal    Boolean  @default(false) @map("push_normal")
+  /// The 11 PM "Tomorrow's classes" message.
+  pushDigest    Boolean  @default(true) @map("push_digest")
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_preferences")
+}
+
+// ───────────────────────────── Files ─────────────────────────────
+
+/// A file kept by the storage service (local `storage/` folder now, S3 later).
+/// Features refer to it; it is never served without the feature's own
+/// permission check. The content type was checked against the file's bytes.
+model StoredFile {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  /// Where the storage service keeps it; never shown to anyone.
+  storageKey   String   @unique @map("storage_key")
+  originalName String   @map("original_name")
+  mimeType     String   @map("mime_type")
+  size         Int
+  sha256       String
+  uploadedById String   @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  uploadedBy User             @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+  materials  CourseMaterial[]
+
+  @@index([uploadedById])
+  @@map("stored_files")
+}
+
+enum MaterialCategory {
+  LECTURE_NOTE
+  SLIDES
+  BOOK
+  LAB
+  REFERENCE
+  OTHER
+
+  @@map("material_category")
+}
+
+/// Something a teacher (or CR) shares with a course (PRD section 14): a file
+/// or a link. Removed materials are kept, hidden, for the audit trail.
+/// SQL: exactly one of file and link.
+model CourseMaterial {
+  id           String           @id @default(uuid(7)) @db.Uuid
+  offeringId   String           @map("offering_id") @db.Uuid
+  title        String
+  description  String?
+  category     MaterialCategory
+  fileId       String?          @map("file_id") @db.Uuid
+  /// An address instead of a file (Google Drive, a website).
+  url          String?
+  uploadedById String           @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt    DateTime?        @map("deleted_at") @db.Timestamptz(3)
+  deletedById  String?          @map("deleted_by_id") @db.Uuid
+  deleteReason String?          @map("delete_reason")
+
+  offering   CourseOffering @relation(fields: [offeringId], references: [id], onDelete: Restrict)
+  file       StoredFile?    @relation(fields: [fileId], references: [id], onDelete: Restrict)
+  uploadedBy User           @relation("MaterialUploader", fields: [uploadedById], references: [id], onDelete: Restrict)
+  deletedBy  User?          @relation("MaterialDeleter", fields: [deletedById], references: [id], onDelete: Restrict)
+
+  @@index([offeringId, createdAt(sort: Desc)])
+  @@map("course_materials")
+}
+
+// ───────────────────────── System tables ─────────────────────────
+
+/// Department-level configuration that administrators can change at runtime
+/// (review window length, class slot times, and similar).
+model SystemSetting {
+  key         String   @id
+  value       Json
+  description String?
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("system_settings")
+}
+
+/// Record of every important change (PRD section 33).
+/// SQL: append-only. A trigger rejects UPDATE and DELETE on this table.
+/// Context ids are plain columns without foreign keys on purpose: history
+/// must never be altered or blocked by changes to the rows it describes.
+model AuditLog {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  occurredAt DateTime @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  /// Null when the system itself made the change (scheduled jobs).
+  actorId    String?  @map("actor_id") @db.Uuid
+  /// Role the actor was using, as it was at that moment.
+  actorRole  String?  @map("actor_role")
+  /// Dotted name, e.g. "attendance.updated", "room.reserved".
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  /// One readable sentence, e.g. "Changed Roll 01 from Absent to Present".
+  summary    String
+  before     Json?
+  after      Json?
+  reason     String?
+  offeringId String?  @map("offering_id") @db.Uuid
+  semesterId String?  @map("semester_id") @db.Uuid
+  batchId    String?  @map("batch_id") @db.Uuid
+  requestId  String?  @map("request_id")
+  ipAddress  String?  @map("ip_address")
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([occurredAt])
+  @@index([entityType, entityId])
+  @@index([actorId, occurredAt])
+  @@index([offeringId, occurredAt])
+  @@index([action])
+  @@map("audit_logs")
+}
